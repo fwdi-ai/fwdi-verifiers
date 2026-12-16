@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Python & build/verify package
+        run: |
+          uv python install ${{ matrix.python-version }}
+          uv build
+          uvx twine check --strict dist/*
+          uv run --python ${{ matrix.python-version }} --with pytest --with ".[enterprise,cli]" python -c "import fwdi_verifiers; from fwdi_verifiers.packs import LegalCitationVerifier, EnterpriseErpPolicyVerifier, DocumentExtractionVerifier, CalibratedJudgeVerifier; print('fwdi_verifiers OK')"
