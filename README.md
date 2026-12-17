@@ -61,6 +61,28 @@ fwdi-verifiers bench verify-decontam
 fwdi-verifiers bench manifest
 ```
 
+## Reproducing the international suite
+
+Pin `forward/enterprise-bench@2.0.0` to run 124 evaluation tasks, including 24 new
+cases for the US, EU (GDPR and AI Act), UK, Latin America and Asia-Pacific.
+Unversioned requests keep the original 100-task suite. Both versions compare
+against the same 20 training tasks. Cases are synthetic. The legal pack checks
+specific required citations; the ERP fixture grades reported JSON state rather
+than certifying a real external transaction.
+
+```bash
+fwdi-verifiers bench --suite-version 2.0.0 info
+fwdi-verifiers bench --suite-version 2.0.0 manifest > manifest.json
+fwdi-verifiers bench --suite-version 2.0.0 verify-decontam > overlap.json
+```
+
+Check that `overlapCount` is zero for 13-grams and keep the manifest with the
+run. Record the actual image digest, model revision, seed and grader versions
+separately. For the judge pack, supply independent paired human and model
+labels from a calibration split. Halt if the kappa check fails. Compare
+acceptance rates by `slice_tag`, reporting sample counts and failed cases.
+The manifest is reproducibility metadata, not a measured model score.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

@@ -2,22 +2,51 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [test, main]
   pull_request:
-    branches: [main]
+    branches: [test, main]
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Install Python & build/verify package
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+      - name: Check the minimum supported Python surface
+        if: matrix.python-version == '3.11'
+        run: |
+          uvx ruff@0.15.12 format --check src tests
+          uvx ruff@0.15.12 check src tests
+          uv run --isolated --no-project --python 3.11 --with mypy==1.20.2 --with types-pyyaml --with pytest mypy src tests
+          uv run --isolated --no-project --python 3.11 --with pyright==1.1.409 --with pytest --with pyyaml pyright src tests
+      - name: Build and exercise the installed wheel
         run: |
           uv python install ${{ matrix.python-version }}
-          uv build
+          uv build --python ${{ matrix.python-version }}
           uvx twine check --strict dist/*
-          uv run --python ${{ matrix.python-version }} --with pytest --with ".[enterprise,cli]" python -c "import fwdi_verifiers; from fwdi_verifiers.packs import LegalCitationVerifier, EnterpriseErpPolicyVerifier, DocumentExtractionVerifier, CalibratedJudgeVerifier; print('fwdi_verifiers OK')"
+          uv venv --python ${{ matrix.python-version }} "$RUNNER_TEMP/verify"
+          source "$RUNNER_TEMP/verify/bin/activate"
+          wheel=$(realpath dist/*.whl)
+          uv pip install pytest "fwdi-verifiers[enterprise,cli] @ file://$wheel"
+          uv pip check
+          python -I -m pytest tests -q
+          fwdi-verifiers --version
+          fwdi-verifiers bench --suite-version 2.0.0 verify-decontam | python -c 'import json,sys; result=json.load(sys.stdin); assert result["decontaminationPassed"] and result["decontaminationNgram"] == 13'
+      - name: Retain tested release distributions
+        if: matrix.python-version == '3.13'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-fwdi-verifiers
+          path: dist/*
+          if-no-files-found: error
