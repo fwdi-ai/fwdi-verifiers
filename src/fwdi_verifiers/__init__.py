@@ -47,7 +47,7 @@ from fwdi_verifiers.packs.finsec import (
 )
 from fwdi_verifiers.packs.legal_citation import LegalCitationVerifier
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "AntiRewardHackingProxy",

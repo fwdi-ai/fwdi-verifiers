@@ -3,39 +3,45 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
 from fwdi_verifiers.core import ScoreResult, TaskItem
 
 
-def _tokenize_span(value: Any) -> list[str]:
-    return re.findall(r"[a-z0-9]+", str(value).lower())
-
-
-def _token_f1(expected: Any, observed: Any) -> float:
+def _span_score(expected: Any, observed: Any, *, exact: bool) -> float:
+    # Money, IDs, dates and legal section numbers are ordered, signed spans. Splitting
+    # on punctuation and comparing token bags would equate 2.99 with 99.2 or -2.99.
+    if isinstance(expected, (list, dict, bool)) or isinstance(observed, (list, dict, bool)):
+        return float(type(expected) is type(observed) and expected == observed)
+    if expected is None or observed is None:
+        return float(expected is observed)
     exp_str = str(expected).strip()
     obs_str = str(observed).strip()
     if exp_str == obs_str:
         return 1.0
-    exp_toks = _tokenize_span(exp_str)
-    obs_toks = _tokenize_span(obs_str)
+    if exact or re.search(r"\d", exp_str) or re.search(r"\d", obs_str):
+        return 0.0
+    exp_toks = re.findall(r"\w+", exp_str.casefold())
+    obs_toks = re.findall(r"\w+", obs_str.casefold())
     if not exp_toks or not obs_toks:
         return 0.0
-    exp_counts: dict[str, int] = {}
-    for t in exp_toks:
-        exp_counts[t] = exp_counts.get(t, 0) + 1
-    overlap = 0
-    for t in obs_toks:
-        if exp_counts.get(t, 0) > 0:
-            overlap += 1
-            exp_counts[t] -= 1
-    if overlap == 0:
-        return 0.0
-    prec = overlap / len(obs_toks)
-    rec = overlap / len(exp_toks)
-    return 2 * prec * rec / (prec + rec)
+    overlap = sum((Counter(exp_toks) & Counter(obs_toks)).values())
+    return 2 * overlap / (len(exp_toks) + len(obs_toks))
+
+
+def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate keys in extracted object")
+    return result
+
+
+def _reject_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON number: {token}")
 
 
 class DocumentExtractionVerifier:
@@ -48,11 +54,11 @@ class DocumentExtractionVerifier:
         json_valid = False
         extracted: dict[str, Any] = {}
         try:
-            parsed = json.loads(candidate_output)
+            parsed = json.loads(candidate_output, object_pairs_hook=_strict_object, parse_constant=_reject_constant)
             if isinstance(parsed, dict):
                 json_valid = True
                 extracted = parsed
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             json_valid = False
         if not json_valid:
             return ScoreResult(
@@ -68,30 +74,40 @@ class DocumentExtractionVerifier:
             if k not in extracted:
                 field_scores.append(0.0)
                 continue
-            if exact_mode:
-                hit = 1.0 if str(extracted[k]).strip() == str(v).strip() else 0.0
-            else:
-                hit = _token_f1(v, extracted[k])
+            hit = _span_score(v, extracted[k], exact=exact_mode)
             field_scores.append(hit)
             if hit >= 1.0:
                 matched += 1
 
         table_scores: list[float] = []
         if expected_tables:
-            obs_tables = extracted.get("tables") if isinstance(extracted.get("tables"), list) else []
-            for t_idx, exp_rows in enumerate(expected_tables):
-                obs_rows = obs_tables[t_idx] if t_idx < len(obs_tables) and isinstance(obs_tables[t_idx], list) else []
-                if isinstance(exp_rows, list):
-                    for r_idx, exp_row in enumerate(exp_rows):
-                        obs_row = obs_rows[r_idx] if r_idx < len(obs_rows) and isinstance(obs_rows[r_idx], list) else []
-                        if isinstance(exp_row, list):
-                            for c_idx, exp_cell in enumerate(exp_row):
-                                obs_cell = obs_row[c_idx] if c_idx < len(obs_row) else ""
-                                table_scores.append(_token_f1(exp_cell, obs_cell))
+            raw_tables = extracted.get("tables")
+            obs_tables = raw_tables if isinstance(raw_tables, list) else []
+            # Score the union of coordinates, so inventing rows or cells costs precision.
+            for t_idx in range(max(len(expected_tables), len(obs_tables))):
+                exp_rows = expected_tables[t_idx] if t_idx < len(expected_tables) else []
+                obs_rows = obs_tables[t_idx] if t_idx < len(obs_tables) else []
+                if not isinstance(exp_rows, list) or not isinstance(obs_rows, list):
+                    table_scores.append(0.0)
+                    continue
+                for r_idx in range(max(len(exp_rows), len(obs_rows))):
+                    exp_row = exp_rows[r_idx] if r_idx < len(exp_rows) else []
+                    obs_row = obs_rows[r_idx] if r_idx < len(obs_rows) else []
+                    if not isinstance(exp_row, list) or not isinstance(obs_row, list):
+                        table_scores.append(0.0)
+                        continue
+                    for c_idx in range(max(len(exp_row), len(obs_row))):
+                        if c_idx >= min(len(exp_row), len(obs_row)):
+                            table_scores.append(0.0)
+                        else:
+                            table_scores.append(_span_score(exp_row[c_idx], obs_row[c_idx], exact=exact_mode))
 
         all_scores = [*field_scores, *table_scores]
-        fidelity = (sum(all_scores) / len(all_scores)) if all_scores else 1.0
-        passed = fidelity >= float(task.expected_signals.get("min_fidelity", 0.9))
+        fidelity = (sum(all_scores) / len(all_scores)) if all_scores else 0.0
+        minimum = float(task.expected_signals.get("min_fidelity", 0.9))
+        if not math.isfinite(minimum) or not 0 < minimum <= 1:
+            raise ValueError("min_fidelity must be in (0, 1]")
+        passed = fidelity >= minimum
         return ScoreResult(
             reward=round(fidelity, 4),
             passed=passed,

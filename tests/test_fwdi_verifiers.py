@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from fwdi_verifiers import (
     AntiRewardHackingProxy,
     Environment,
@@ -27,7 +28,10 @@ from fwdi_verifiers.packs.legal_citation import LegalCitationVerifier
 
 
 def test_documented_public_imports_and_adapters(tmp_path: Path) -> None:
-    assert __version__ == "0.1.0"
+    import tomllib
+
+    metadata = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert __version__ == metadata["project"]["version"]
     assert isinstance(LegalCitationVerifier(), Rubric)
     assert isinstance(EnterpriseErpPolicyVerifier(), Rubric)
     assert isinstance(DocumentExtractionVerifier(), Rubric)
