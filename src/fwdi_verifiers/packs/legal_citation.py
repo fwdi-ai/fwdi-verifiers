@@ -15,7 +15,8 @@ CitationAuditorFn = Callable[[str, list[str], list[str]], tuple[list[str], list[
 
 def _normalize_citation_token(text: str) -> str:
     """Normalize whitespace and punctuation variants (Art. 422 / Art 422 / 15 U.S.C. § 78j)."""
-    return re.sub(r"\s+", " ", text.strip())
+    text = re.sub(r"\b(Art|Sec)\.(?=\s|$)", r"\1", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", text.strip()).casefold()
 
 
 class LegalCitationVerifier:
@@ -29,20 +30,16 @@ class LegalCitationVerifier:
         cleaned = _normalize_citation_token(citation)
         if not cleaned:
             return False
-        pattern = re.compile(rf"(?<!\w){re.escape(cleaned)}(?!\w)", re.IGNORECASE)
-        if pattern.search(text) is not None:
-            return True
-        # Also tolerate collapsed whitespace or omitted period after Art/Sec/§ across jurisdictions
-        relaxed = re.escape(cleaned).replace(r"\.", r"\.?").replace(r"\ ", r"\s+")
-        return re.search(rf"(?<!\w){relaxed}(?!\w)", text, re.IGNORECASE) is not None
+        # A trailing sentence stop is fine. A dotted sub-section is not the parent citation.
+        return re.search(rf"(?<!\w){re.escape(cleaned)}(?!\w|\.\d)", _normalize_citation_token(text)) is not None
 
     def score(self, task: TaskItem, candidate_output: str, metadata: Mapping[str, Any] | None = None) -> ScoreResult:
-        meta = dict(metadata or {})
         required_citations = [str(c) for c in task.expected_signals.get("required_citations", [])]
         forbidden_citations = [str(c) for c in task.expected_signals.get("forbidden_citations", [])]
-        auditor = meta.get("citation_auditor") if callable(meta.get("citation_auditor")) else self._citation_auditor
+        auditor = self._citation_auditor
         if auditor is not None:
-            found, hallucinated = auditor(candidate_output, required_citations, forbidden_citations)
+            verified, hallucinated = auditor(candidate_output, required_citations, forbidden_citations)
+            found = [c for c in required_citations if c in verified]
         else:
             found = [c for c in required_citations if self._contains_citation(candidate_output, c)]
             hallucinated = [c for c in forbidden_citations if self._contains_citation(candidate_output, c)]
