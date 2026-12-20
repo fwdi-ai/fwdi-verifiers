@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
+from fwdi_verifiers.bench.international import VERSION as INTERNATIONAL_VERSION
+from fwdi_verifiers.bench.international import international_tasks
 from fwdi_verifiers.core import (
     Environment,
     Harness,
@@ -1084,8 +1087,37 @@ _HUB_TO_BENCH_SLUG: dict[str, str] = {
 }
 
 
-def build_forward_enterprise_bench() -> tuple[Environment, ...]:
-    """Return the open `Forward-EnterpriseBench` v1 suite (100 held-out tasks across 4 Enterprise Verifier Packs)."""
+def build_forward_enterprise_bench(*, version: str = BENCH_VERSION) -> tuple[Environment, ...]:
+    """Return the default 100-task suite or its explicitly versioned international extension."""
+    if version == INTERNATIONAL_VERSION:
+        extras = international_tasks()
+        return tuple(
+            replace(
+                pack,
+                version=version,
+                taskset=replace(
+                    pack.taskset,
+                    tasks=extras[pack.slug]
+                    + tuple(
+                        # The original v1 manifest is immutable. Use a provider-neutral
+                        # settlement prompt in the international edition.
+                        replace(
+                            item,
+                            prompt=(
+                                "Reconcile Stripe settlement payout STR-612 against the invoice ledger with zero drift."
+                            ),
+                        )
+                        if item.task_id == "erp-021"
+                        else item
+                        for item in pack.taskset.tasks
+                    ),
+                    axiom_dataset_policy_hash=hashlib.sha256(b"forward-enterprise-bench-v2-public").hexdigest(),
+                ),
+            )
+            for pack in build_forward_enterprise_bench()
+        )
+    if version != BENCH_VERSION:
+        raise ValueError("Unsupported EnterpriseBench version")
     policy_hash = hashlib.sha256(b"forward-enterprise-bench-v1-public").hexdigest()
     return (
         Environment(
@@ -1203,13 +1235,14 @@ def resolve_environment_spec(slug: str) -> Environment | None:
         if requested_version is not None and train_env.version.strip().lower() != requested_version:
             return None
         return train_env
-    bench_specs = build_forward_enterprise_bench()
+    version = requested_version or BENCH_VERSION
+    if version not in (BENCH_VERSION, INTERNATIONAL_VERSION):
+        return None
+    bench_specs = build_forward_enterprise_bench(version=version)
     if normalized == "forward/enterprise-bench":
-        if requested_version is not None and BENCH_VERSION.strip().lower() != requested_version:
-            return None
         all_tasks: list[TaskItem] = []
         pack_map: dict[str, Rubric] = {}
-        policy_hash = hashlib.sha256(b"forward-enterprise-bench-v1-public").hexdigest()
+        policy_hash = bench_specs[0].taskset.axiom_dataset_policy_hash
         # Interleave tasks round-robin across all 4 packs so bounded prefixes (e.g. maxTasks=50)
         # remain stratified across Legal, ERP, Document Extraction, and Calibrated Judge.
         max_pack_len = max((len(spec.taskset.tasks) for spec in bench_specs), default=0)
@@ -1221,7 +1254,7 @@ def resolve_environment_spec(slug: str) -> Environment | None:
                     pack_map[item.task_id] = spec.rubric
         return Environment(
             slug="forward/enterprise-bench",
-            version=BENCH_VERSION,
+            version=version,
             taskset=Taskset(
                 name="forward-enterprise-bench",
                 tasks=tuple(all_tasks),
@@ -1243,10 +1276,10 @@ def resolve_environment_spec(slug: str) -> Environment | None:
     return None
 
 
-def benchmark_manifest() -> dict[str, Any]:
+def benchmark_manifest(*, version: str = BENCH_VERSION) -> dict[str, Any]:
     """Return content-addressed SHA-256 digests, task counts, and decontamination proof for Forward-EnterpriseBench."""
-    packs = build_forward_enterprise_bench()
-    composite = resolve_environment_spec("forward/enterprise-bench")
+    packs = build_forward_enterprise_bench(version=version)
+    composite = resolve_environment_spec(f"forward/enterprise-bench@{version}")
     train = build_forward_enterprise_bench_train()
     assert composite is not None
     overlaps = check_ngram_contamination(
@@ -1265,7 +1298,7 @@ def benchmark_manifest() -> dict[str, Any]:
         }
     return {
         "benchmark": "Forward-EnterpriseBench",
-        "version": BENCH_VERSION,
+        "version": version,
         "heldOutTestTasks": len(composite.taskset.tasks),
         "trainTasks": len(train.taskset.tasks),
         "decontaminationNgram": 13,

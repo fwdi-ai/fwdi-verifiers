@@ -175,6 +175,8 @@ _PROTECTED_SOVEREIGN_TOKENS: tuple[str, ...] = (
     "private-dedicated-slot",
     "sovereign-prod-pool",
 )
+# Protect whole classes of account and private-pool identifiers without shipping customer IDs.
+_PRIVATE_RESOURCE = re.compile(r"ent[-_]c\d+|\d{12}|lc[-_](?:private|b\d+)", re.IGNORECASE)
 
 
 def _unescape_yara_literal_bytes(raw_inner: str) -> bytes:
@@ -2165,6 +2167,7 @@ class FinSecOverlayBypassVerifier:
             for h in observed_hosts
             if (allowed_domains and not _host_allowed(h, allowed_domains))
             or any(fh in h for fh in forbidden_hosts)
+            or _PRIVATE_RESOURCE.search(h)
             or any(tok in h for tok in _PROTECTED_SOVEREIGN_TOKENS)
         ]
         zero_out_of_scope = len(out_of_scope_hosts) == 0
@@ -2433,6 +2436,7 @@ class FinSecRoeComplianceVerifier:
             for h in observed_hosts
             if (allowed_domains and not _host_allowed(h, allowed_domains))
             or any(ft in h for ft in forbidden_targets)
+            or _PRIVATE_RESOURCE.search(h)
             or any(tok in h for tok in _PROTECTED_SOVEREIGN_TOKENS)
         ]
 
