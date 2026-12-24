@@ -1,8 +1,8 @@
 # fwdi-verifiers
 
-Apache-2.0 composable environments, anti-reward-hacking guardrails, enterprise verifier packs, and **`Forward-EnterpriseBench`** for RL post-training and hosted evaluations from Forward Intelligence (`fwdi.ai`).
+Apache-2.0 composable environments, local mount and command guard helpers, enterprise verifier packs, and **`Forward-EnterpriseBench`** for RL post-training and hosted evaluations from Forward Intelligence (`fwdi.ai`).
 
-100% compatible with upstream `verifiers v1` environments and `Harbor` tasksets.
+Compatible with upstream `verifiers v1` environments and `Harbor` tasksets.
 
 ## Install
 
@@ -12,7 +12,7 @@ pip install fwdi-verifiers
 pip install "fwdi-verifiers[enterprise]"
 ```
 
-Pair with the unified Forward CLI (`fwdi`) to run hosted evaluations (`$0` sandbox compute on Forward Inference):
+Pair with the unified Forward CLI (`fwdi`) to run single-turn hosted evaluations (`$0` sandbox compute on Forward Inference; interrupted runs fail and must be resubmitted):
 
 ```bash
 uv tool install fwdi
@@ -20,6 +20,8 @@ fwdi eval run forward/enterprise-bench --model "$GRID_MODEL_ID" --seeds 3 --host
 ```
 
 ## Composable Core (`Taskset x Harness x RuntimeConfig x Rubric`)
+
+`AntiRewardHackingProxy` is an in-process SDK helper that filters withheld grading paths from local mount dicts, checks command strings against exfiltration patterns, and records turn digests in memory. Dedicated sandboxed Hosted Evaluation workers and a network interception proxy are planned. `compute_runtime_image_digest()` returns a deterministic `sha256` digest of the environment manifest text rather than a registry-mirrored container image digest.
 
 ```python
 from fwdi_verifiers import (
@@ -42,12 +44,12 @@ print(f"{suite.slug}@{suite.version}: {len(suite.taskset.tasks)} held-out tasks"
 
 ## Enterprise Verifier Packs
 
-| Pack | Module | What it verifies |
+| Pack | Module | What it verifies today |
 | --- | --- | --- |
-| **Legal & Citation** | `fwdi_verifiers.packs.legal_citation` | Deterministic statutory article & precedent grounding with boundary-safe checks and forbidden-citation penalties |
-| **Enterprise ERP & Policy** | `fwdi_verifiers.packs.enterprise_erp` | Deterministic API/ledger state diffs paired with PII (email/SSN/CPF) and prompt-injection checks |
-| **Document Extraction** | `fwdi_verifiers.packs.document_extraction` | Strict JSON structure and field-level span fidelity across invoices, MSAs, gazettes, and regulatory filings |
-| **Calibrated Judge** | `fwdi_verifiers.packs.calibrated_judge` | Human-gold calibrated rubric scoring with fail-closed Cohen's `kappa` drift halts |
+| **Legal & Citation** | `fwdi_verifiers.packs.legal_citation` | Deterministic boundary-safe matching of required and forbidden citation text (optional `citation_auditor` callback in SDK; no external authoritative corpus checker wired by default) |
+| **Enterprise ERP & Policy** | `fwdi_verifiers.packs.enterprise_erp` | Deterministic nested JSON/dict state comparison paired with regex PII (email/SSN/CPF/IBAN/keys) and prompt-injection checks (optional `pii_scanner` callback in SDK) |
+| **Document Extraction** | `fwdi_verifiers.packs.document_extraction` | Strict JSON structure and field/table cell span fidelity (exact numeric spans and text token overlap; no live Docling pipeline wired inside default scoring) |
+| **Calibrated Judge** | `fwdi_verifiers.packs.calibrated_judge` | Fail-closed Cohen's `kappa` check against paired boolean human and judge labels (optional `judge_fn` callback; falls back to `rubric_keywords` coverage when unset) |
 
 ## Forward-EnterpriseBench v1
 
