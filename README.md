@@ -10,6 +10,8 @@ Compatible with upstream `verifiers v1` environments and `Harbor` tasksets.
 pip install fwdi-verifiers
 # With enterprise validation extras:
 pip install "fwdi-verifiers[enterprise]"
+# With upstream Prime `verifiers` (`verifiers.v1`, >=0.4.0,<1.0) adapter support:
+pip install "fwdi-verifiers[verifiers]"
 ```
 
 Pair with the unified Forward CLI (`fwdi`) to run single-turn hosted evaluations (`$0` sandbox compute on Forward Inference; interrupted runs fail and must be resubmitted):
