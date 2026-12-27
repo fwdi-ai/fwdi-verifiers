@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import importlib
+import itertools
 import math
+import re
 import threading
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from typing import Any, TypeVar
 
 from fwdi_verifiers.core import (
@@ -20,6 +23,7 @@ from fwdi_verifiers.core import (
 )
 
 SUPPORTED_VERIFIERS_SPEC = "verifiers>=0.4.0,<1.0"
+_NON_FINITE_REWARD_RE = re.compile(r"^reward .+ must be finite, got ")
 
 _T = TypeVar("_T")
 
@@ -31,12 +35,13 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
     except RuntimeError:
         return asyncio.run(coro)
 
+    ctx = contextvars.copy_context()
     outcome: list[_T] = []
     failure: list[BaseException] = []
 
     def _runner() -> None:
         try:
-            outcome.append(asyncio.run(coro))
+            outcome.append(ctx.run(asyncio.run, coro))
         except BaseException as exc:  # noqa: BLE001
             failure.append(exc)
 
@@ -48,8 +53,19 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
     return outcome[0]
 
 
+def _validate_pass_threshold(pass_threshold: float) -> float:
+    threshold = float(pass_threshold)
+    if not math.isfinite(threshold):
+        raise ValueError(f"`pass_threshold` must be finite, got {pass_threshold!r}.")
+    return threshold
+
+
 def _score_to_result(
-    raw: float, *, pass_threshold: float, extra_checks: Mapping[str, bool] | None = None
+    raw: float,
+    *,
+    pass_threshold: float,
+    extra_checks: Mapping[str, bool] | None = None,
+    extra_metrics: Mapping[str, int | float] | None = None,
 ) -> ScoreResult:
     if not math.isfinite(raw):
         return ScoreResult(
@@ -58,16 +74,23 @@ def _score_to_result(
             checks={"verifiers_v1_finite": False, "verifiers_v1_threshold": False},
             diagnostics=f"verifiers_v1 non-finite score rejected fail-closed (raw={raw!r})",
         )
+    passed = raw >= pass_threshold
     clamped = max(0.0, min(1.0, raw))
-    passed = clamped >= pass_threshold
     checks: dict[str, bool] = {"verifiers_v1_finite": True, "verifiers_v1_threshold": passed}
     if extra_checks:
         checks.update(extra_checks)
+    metrics: dict[str, int | float] = {"raw_reward": raw}
+    if extra_metrics:
+        metrics.update(extra_metrics)
+    diag = (
+        f"verifiers_v1 score={clamped:.4f}" if clamped == raw else f"verifiers_v1 score={clamped:.4f} (raw={raw:.4f})"
+    )
     return ScoreResult(
         reward=clamped,
         passed=passed,
         checks=checks,
-        diagnostics=f"verifiers_v1 score={clamped:.4f}",
+        diagnostics=diag,
+        metrics=metrics,
     )
 
 
@@ -81,11 +104,11 @@ class VerifiersV1Adapter:
         task_scorer: Callable[[TaskItem, str, Mapping[str, Any] | None], ScoreResult] | None = None,
         pass_threshold: float = 0.5,
     ) -> None:
-        if score_fn is None and task_scorer is None:
-            raise ValueError("VerifiersV1Adapter requires either `score_fn` or `task_scorer`.")
+        if (score_fn is None) == (task_scorer is None):
+            raise ValueError("VerifiersV1Adapter requires exactly one of `score_fn` or `task_scorer`.")
         self._score_fn = score_fn
         self._task_scorer = task_scorer
-        self._pass_threshold = pass_threshold
+        self._pass_threshold = _validate_pass_threshold(pass_threshold)
 
     def score(self, task: TaskItem, candidate_output: str, metadata: Mapping[str, Any] | None = None) -> ScoreResult:
         if self._task_scorer is not None:
@@ -101,11 +124,15 @@ class VerifiersV1Adapter:
         *,
         slug: str,
         version: str,
-        dataset: Sequence[Mapping[str, Any]],
+        dataset: Iterable[Mapping[str, Any]],
         score_fn: Callable[[str, str, dict[str, Any]], float],
         policy_hash: str,
         pass_threshold: float = 0.5,
+        max_tasks: int | None = None,
     ) -> Environment:
+        if max_tasks is not None and max_tasks < 1:
+            raise ValueError("`max_tasks` must be >= 1 when specified.")
+        bounded_rows = itertools.islice(dataset, max_tasks) if max_tasks is not None else dataset
         tasks = tuple(
             TaskItem(
                 task_id=str(row.get("id", f"vf-{idx}")),
@@ -114,7 +141,7 @@ class VerifiersV1Adapter:
                 slice_tag=str(row.get("slice", "verifiers_v1")),
                 partition="test",
             )
-            for idx, row in enumerate(dataset)
+            for idx, row in enumerate(bounded_rows)
         )
         return Environment(
             slug=slug,
@@ -126,38 +153,85 @@ class VerifiersV1Adapter:
         )
 
 
+def _parse_v1_slug(slug: str) -> tuple[str | None, str]:
+    cleaned = slug.strip()
+    if "+" in cleaned:
+        env_id, taskset_id = cleaned.split("+", 1)
+        return (env_id.strip() or None), taskset_id.strip()
+    return None, cleaned
+
+
 def _build_v1_env_config(
     v1_mod: Any,
     slug: str,
-    env_config: Mapping[str, Any] | Any | None,
+    env_config: Any = None,
 ) -> Any:
     """Resolve an upstream `verifiers.v1.EnvConfig` from a slug (`taskset_id` or `env_id+taskset_id`) or config."""
     env_config_cls = getattr(v1_mod, "EnvConfig", None)
-    if env_config is not None and env_config_cls is not None and isinstance(env_config, env_config_cls):
-        return env_config
+    resolve_fn = getattr(v1_mod, "resolve_env_config", None)
+    slug_env_id, slug_taskset_id = _parse_v1_slug(slug)
 
-    if isinstance(env_config, Mapping):
-        raw: dict[str, Any] = dict(env_config)
+    raw: Any
+    if env_config is None:
+        raw = {"taskset": {"id": slug_taskset_id}}
+        if slug_env_id:
+            raw["id"] = slug_env_id
+    elif isinstance(env_config, Mapping):
+        raw = dict(env_config)
+        if not raw.get("id") and slug_env_id:
+            raw["id"] = slug_env_id
         taskset_val = raw.get("taskset")
         if taskset_val is None:
-            raw["taskset"] = {"id": slug}
-        elif isinstance(taskset_val, Mapping) and not taskset_val.get("id"):
-            raw["taskset"] = {**taskset_val, "id": slug}
-    elif env_config is None:
-        if "+" in slug:
-            env_id, taskset_id = slug.split("+", 1)
-            raw = {"id": env_id.strip(), "taskset": {"id": taskset_id.strip()}}
-        else:
-            raw = {"taskset": {"id": slug.strip()}}
+            raw["taskset"] = {"id": slug_taskset_id}
+        elif isinstance(taskset_val, Mapping):
+            if not taskset_val.get("id"):
+                raw["taskset"] = {**taskset_val, "id": slug_taskset_id}
+        elif not getattr(taskset_val, "id", None):
+            copy_fn = getattr(taskset_val, "model_copy", None)
+            raw["taskset"] = copy_fn(update={"id": slug_taskset_id}) if callable(copy_fn) else {"id": slug_taskset_id}
+    elif env_config_cls is not None and isinstance(env_config, env_config_cls):
+        updates: dict[str, Any] = {}
+        if not getattr(env_config, "id", None) and slug_env_id:
+            updates["id"] = slug_env_id
+        ts_obj = getattr(env_config, "taskset", None)
+        if ts_obj is None:
+            updates["taskset"] = {"id": slug_taskset_id}
+        elif not getattr(ts_obj, "id", None):
+            ts_copy = getattr(ts_obj, "model_copy", None)
+            updates["taskset"] = (
+                ts_copy(update={"id": slug_taskset_id}) if callable(ts_copy) else {"id": slug_taskset_id}
+            )
+        patched = env_config.model_copy(update=updates) if updates else env_config
+        # Always narrow through `resolve_env_config` so base `EnvConfig` resolves to concrete env config subclasses.
+        raw = patched.model_dump() if type(patched) is env_config_cls else patched
     else:
         return env_config
 
-    resolve_fn = getattr(v1_mod, "resolve_env_config", None)
     if callable(resolve_fn):
         return resolve_fn(raw)
     if env_config_cls is not None:
-        return env_config_cls.model_validate(raw)
+        return raw if isinstance(raw, env_config_cls) else env_config_cls.model_validate(raw)
     return raw
+
+
+def _message_content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Sequence):
+        fragments: list[str] = []
+        for part in content:
+            if isinstance(part, str) and part:
+                fragments.append(part)
+            elif isinstance(part, Mapping):
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    fragments.append(text)
+            else:
+                text = getattr(part, "text", None)
+                if isinstance(text, str) and text:
+                    fragments.append(text)
+        return "\n".join(fragments)
+    return ""
 
 
 def _extract_v1_task_prompt(task_data: Any) -> str:
@@ -170,9 +244,10 @@ def _extract_v1_task_prompt(task_data: Any) -> str:
     if isinstance(raw_prompt, Sequence):
         parts: list[str] = []
         for msg in raw_prompt:
-            content = getattr(msg, "content", None)
-            if isinstance(content, str) and content:
-                parts.append(content)
+            content = msg.get("content") if isinstance(msg, Mapping) else getattr(msg, "content", None)
+            text = _message_content_to_text(content)
+            if text:
+                parts.append(text)
         return "\n\n".join(parts)
     return ""
 
@@ -201,11 +276,10 @@ def _adapt_v1_taskset_env(
             f"Upstream verifiers taskset '{slug}' is unbounded; supply `max_tasks` to bound materialization."
         )
 
+    bounded_iter = itertools.islice(upstream_taskset, max_tasks) if max_tasks is not None else upstream_taskset
     task_items: list[TaskItem] = []
     v1_tasks_by_id: dict[str, Any] = {}
-    for idx, v1_task in enumerate(upstream_taskset):
-        if max_tasks is not None and idx >= max_tasks:
-            break
+    for idx, v1_task in enumerate(bounded_iter):
         data = getattr(v1_task, "data", None)
         if data is None:
             raise ValueError(f"Upstream verifiers task at index {idx} in '{slug}' exposes no `data` attribute.")
@@ -215,7 +289,11 @@ def _adapt_v1_taskset_env(
             if raw_id
             else f"vf-{getattr(data, 'idx', idx) if getattr(data, 'idx', None) is not None else idx}"
         )
-        task_id = base_id if base_id not in v1_tasks_by_id else f"{base_id}-{idx}"
+        task_id = base_id
+        suffix = idx
+        while task_id in v1_tasks_by_id:
+            task_id = f"{base_id}-{suffix}"
+            suffix += 1
         prompt_text = _extract_v1_task_prompt(data)
         dump_fn = getattr(data, "model_dump", None)
         dumped: Any = dump_fn(mode="json", exclude_none=True) if callable(dump_fn) else {}
@@ -242,6 +320,7 @@ def _adapt_v1_taskset_env(
     user_msg_cls = v1_mod.UserMessage
     assistant_msg_cls = v1_mod.AssistantMessage
     system_msg_cls = getattr(v1_mod, "SystemMessage", None)
+    task_error_cls = getattr(v1_mod, "TaskError", None)
 
     def _score_v1_task(task: TaskItem, candidate_output: str, metadata: Mapping[str, Any] | None) -> ScoreResult:
         _ = metadata
@@ -259,10 +338,21 @@ def _adapt_v1_taskset_env(
         parent_idx: int | None = None
         system_prompt = getattr(v1_task.data, "system_prompt", None)
         if isinstance(system_prompt, str) and system_prompt and system_msg_cls is not None:
-            nodes.append(message_node_cls(parent=None, message=system_msg_cls(content=system_prompt)))
+            nodes.append(message_node_cls(parent=None, message=system_msg_cls(content=system_prompt), sampled=False))
             parent_idx = 0
-        nodes.append(message_node_cls(parent=parent_idx, message=user_msg_cls(content=task.prompt)))
-        parent_idx = len(nodes) - 1
+
+        raw_prompt = getattr(v1_task.data, "prompt", None)
+        if isinstance(raw_prompt, str):
+            if raw_prompt:
+                nodes.append(
+                    message_node_cls(parent=parent_idx, message=user_msg_cls(content=raw_prompt), sampled=False)
+                )
+                parent_idx = len(nodes) - 1
+        elif isinstance(raw_prompt, Sequence):
+            for msg in raw_prompt:
+                nodes.append(message_node_cls(parent=parent_idx, message=msg, sampled=False))
+                parent_idx = len(nodes) - 1
+
         nodes.append(
             message_node_cls(
                 parent=parent_idx,
@@ -279,7 +369,8 @@ def _adapt_v1_taskset_env(
             _run_coro_sync(v1_task.score(trace))
         except Exception as exc:
             cause = exc.__cause__
-            if isinstance(cause, ValueError) and "must be finite" in str(cause).lower():
+            is_task_error = isinstance(exc, task_error_cls) if isinstance(task_error_cls, type) else False
+            if is_task_error and isinstance(cause, ValueError) and _NON_FINITE_REWARD_RE.match(str(cause)):
                 return ScoreResult(
                     reward=0.0,
                     passed=False,
@@ -287,6 +378,18 @@ def _adapt_v1_taskset_env(
                     diagnostics=f"verifiers_v1 non-finite score rejected fail-closed ({cause})",
                 )
             raise
+
+        if getattr(trace, "dropped", False):
+            return ScoreResult(
+                reward=0.0,
+                passed=False,
+                checks={
+                    "verifiers_v1_finite": True,
+                    "verifiers_v1_not_dropped": False,
+                    "verifiers_v1_threshold": False,
+                },
+                diagnostics=f"verifiers_v1 task '{task.task_id}' trace was dropped during scoring.",
+            )
 
         errors = getattr(trace, "errors", None) or []
         if errors:
@@ -298,7 +401,8 @@ def _adapt_v1_taskset_env(
             )
 
         rewards_map = getattr(trace, "rewards", None) or {}
-        if not rewards_map:
+        non_null_rewards = {name: r for name, r in rewards_map.items() if r is not None}
+        if not non_null_rewards:
             return ScoreResult(
                 reward=0.0,
                 passed=False,
@@ -311,10 +415,35 @@ def _adapt_v1_taskset_env(
             )
 
         total_reward = float(getattr(trace, "reward", 0.0))
-        extra_checks = {
-            f"reward:{name}": bool(r is not None and float(r.value) > 0.0) for name, r in rewards_map.items()
-        }
-        return _score_to_result(total_reward, pass_threshold=pass_threshold, extra_checks=extra_checks)
+        extra_checks: dict[str, bool] = {}
+        extra_metrics: dict[str, int | float] = {}
+        for name, reward_entry in non_null_rewards.items():
+            score_val = float(getattr(reward_entry, "score", getattr(reward_entry, "value", 0.0)))
+            weight_val = float(getattr(reward_entry, "weight", 1.0))
+            weighted_val = float(getattr(reward_entry, "value", score_val * weight_val))
+            if math.isfinite(weighted_val):
+                extra_metrics[f"reward:{name}"] = weighted_val
+            if weight_val < 0.0:
+                extra_checks[f"reward:{name}"] = weighted_val >= 0.0
+            elif weight_val == 0.0:
+                extra_checks[f"reward:{name}"] = score_val > 0.0
+            else:
+                extra_checks[f"reward:{name}"] = weighted_val > 0.0
+
+        trace_metrics = getattr(trace, "metrics", None)
+        if isinstance(trace_metrics, Mapping):
+            for metric_name, metric_val in trace_metrics.items():
+                if isinstance(metric_val, bool):
+                    continue
+                if isinstance(metric_val, (int, float)) and math.isfinite(float(metric_val)):
+                    extra_metrics[f"metric:{metric_name}"] = metric_val
+
+        return _score_to_result(
+            total_reward,
+            pass_threshold=pass_threshold,
+            extra_checks=extra_checks,
+            extra_metrics=extra_metrics,
+        )
 
     return Environment(
         slug=slug,
@@ -330,11 +459,11 @@ def adapt_verifiers_environment(
     slug: str,
     *,
     version: str = "1.0.0",
-    dataset: Sequence[Mapping[str, Any]] | None = None,
+    dataset: Iterable[Mapping[str, Any]] | None = None,
     score_fn: Callable[[str, str, dict[str, Any]], float] | None = None,
     policy_hash: str | None = None,
     loader: Callable[[str], Any] | None = None,
-    env_config: Mapping[str, Any] | Any | None = None,
+    env_config: Any = None,
     max_tasks: int | None = None,
     pass_threshold: float = 0.5,
 ) -> Environment:
@@ -347,6 +476,10 @@ def adapt_verifiers_environment(
     3. Legacy ``verifiers.load_environment(slug)`` or a custom ``loader`` returning an object with
        ``dataset`` and callable ``rubric``.
     """
+    validated_threshold = _validate_pass_threshold(pass_threshold)
+    if max_tasks is not None and max_tasks < 1:
+        raise ValueError("`max_tasks` must be >= 1 when specified.")
+
     resolved_policy = policy_hash or hashlib.sha256(f"verifiers-v1:{slug}@{version}".encode()).hexdigest()
     if dataset is not None and score_fn is not None:
         return VerifiersV1Adapter.wrap_environment(
@@ -355,7 +488,8 @@ def adapt_verifiers_environment(
             dataset=dataset,
             score_fn=score_fn,
             policy_hash=resolved_policy,
-            pass_threshold=pass_threshold,
+            pass_threshold=validated_threshold,
+            max_tasks=max_tasks,
         )
 
     v1_mod: Any = None
@@ -365,7 +499,9 @@ def adapt_verifiers_environment(
         if getattr(upstream_env, "taskset", None) is not None and getattr(upstream_env, "dataset", None) is None:
             try:
                 v1_mod = importlib.import_module("verifiers.v1")
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"verifiers", "verifiers.v1"}:
+                    raise
                 raise ImportError(
                     "Loaded a `verifiers.v1` environment via `loader`, "
                     f"but `{SUPPORTED_VERIFIERS_SPEC}` is not installed."
@@ -381,7 +517,9 @@ def adapt_verifiers_environment(
 
         try:
             v1_mod = importlib.import_module("verifiers.v1")
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"verifiers", "verifiers.v1"}:
+                raise
             v1_mod = None
 
         v1_loader = getattr(v1_mod, "load_environment", None) if v1_mod is not None else None
@@ -407,7 +545,7 @@ def adapt_verifiers_environment(
             version=version,
             policy_hash=resolved_policy,
             max_tasks=max_tasks,
-            pass_threshold=pass_threshold,
+            pass_threshold=validated_threshold,
         )
 
     upstream_dataset = getattr(upstream_env, "dataset", None)
@@ -425,17 +563,12 @@ def adapt_verifiers_environment(
             return float(raw_score)
         raise ValueError(f"Upstream verifiers environment '{slug}' has no callable rubric.")
 
-    rows = list(upstream_dataset)
-    if max_tasks is not None:
-        if max_tasks < 1:
-            raise ValueError("`max_tasks` must be >= 1 when specified.")
-        rows = rows[:max_tasks]
-
     return VerifiersV1Adapter.wrap_environment(
         slug=slug,
         version=version,
-        dataset=rows,
+        dataset=upstream_dataset,
         score_fn=_wrapped_score,
         policy_hash=resolved_policy,
-        pass_threshold=pass_threshold,
+        pass_threshold=validated_threshold,
+        max_tasks=max_tasks,
     )

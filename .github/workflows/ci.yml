@@ -52,6 +52,7 @@ jobs:
           if-no-files-found: error
 
   verifiers-compat:
+    if: github.event_name != 'workflow_call'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -65,13 +66,16 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
       - name: Exercise adapter against real upstream verifiers==${{ matrix.verifiers-version }}
+        env:
+          FWDI_REQUIRE_UPSTREAM_VERIFIERS: "1"
         run: |
           uv python install ${{ matrix.python-version }}
           uv build --python ${{ matrix.python-version }}
           uv venv --python ${{ matrix.python-version }} "$RUNNER_TEMP/verify-vf"
           source "$RUNNER_TEMP/verify-vf/bin/activate"
           wheel=$(realpath dist/*.whl)
-          uv pip install pytest "verifiers==${{ matrix.verifiers-version }}" "fwdi-verifiers[enterprise,cli] @ file://$wheel"
+          uv pip install pytest "verifiers==${{ matrix.verifiers-version }}" "fwdi-verifiers[enterprise,cli,verifiers] @ file://$wheel"
           uv pip check
+          python -I -c "import verifiers, verifiers.v1"
           python -I -m pytest tests/test_fwdi_verifiers.py -k real_upstream_verifiers -v
           python -I -m pytest tests -q

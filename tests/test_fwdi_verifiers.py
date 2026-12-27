@@ -183,13 +183,82 @@ def test_missing_verifiers_package_reports_accurate_version_requirement(monkeypa
     assert "verifiers>=1.0" not in msg
 
 
+def test_explicit_and_legacy_max_tasks_bounds_lazily() -> None:
+    """Explicit `(dataset, score_fn)` and legacy loader respect `max_tasks` lazily without draining iterables."""
+    pulled = 0
+
+    def _gen() -> Any:
+        nonlocal pulled
+        idx = 0
+        while True:
+            pulled += 1
+            yield {"id": f"lazy-{idx}", "prompt": f"p{idx}", "info": {"n": idx}}
+            idx += 1
+
+    env_explicit = adapt_verifiers_environment(
+        "lazy-explicit",
+        dataset=_gen(),
+        score_fn=lambda _p, c, info: 1.0 if str(info["n"]) in c else 0.0,
+        max_tasks=2,
+    )
+    assert len(env_explicit.taskset.tasks) == 2
+    assert pulled == 2
+
+    pulled = 0
+
+    class _LazyLegacyEnv:
+        dataset = _gen()
+
+        @staticmethod
+        def rubric(_p: str, c: str, info: dict[str, Any]) -> float:
+            return 1.0 if str(info["n"]) in c else 0.0
+
+    env_legacy = adapt_verifiers_environment("lazy-legacy", loader=lambda _s: _LazyLegacyEnv(), max_tasks=3)
+    assert len(env_legacy.taskset.tasks) == 3
+    assert pulled == 3
+
+    with pytest.raises(ValueError, match="max_tasks"):
+        adapt_verifiers_environment(
+            "bad-max",
+            dataset=[{"id": "1", "prompt": "hi"}],
+            score_fn=lambda _p, _c, _i: 1.0,
+            max_tasks=0,
+        )
+
+    # Unclamped thresholding: negative reward with pass_threshold=0.0 must fail; >1.0 with threshold=1.5 must pass.
+    neg_env = adapt_verifiers_environment(
+        "neg",
+        dataset=[{"id": "n1", "prompt": "hi"}],
+        score_fn=lambda _p, _c, _i: -2.0,
+        pass_threshold=0.0,
+    )
+    neg_res = neg_env.rubric.score(neg_env.taskset.tasks[0], "x")
+    assert neg_res.passed is False and neg_res.reward == 0.0 and neg_res.metrics["raw_reward"] == -2.0
+
+    high_env = adapt_verifiers_environment(
+        "high",
+        dataset=[{"id": "h1", "prompt": "hi"}],
+        score_fn=lambda _p, _c, _i: 3.0,
+        pass_threshold=1.5,
+    )
+    high_res = high_env.rubric.score(high_env.taskset.tasks[0], "x")
+    assert high_res.passed is True and high_res.reward == 1.0 and high_res.metrics["raw_reward"] == 3.0
+
+
 def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Load and score a real upstream `verifiers.v1` Taskset & Env through `verifiers.v1.load_environment`."""
+    """Load and score real upstream `verifiers.v1` environments across edge cases (0.4.0 & 0.5.2)."""
     import asyncio
+    import importlib
+    import os
     import sys
     import types
 
-    v1: Any = pytest.importorskip("verifiers.v1")
+    v1: Any
+    if os.environ.get("FWDI_REQUIRE_UPSTREAM_VERIFIERS") == "1":
+        v1 = importlib.import_module("verifiers.v1")
+    else:
+        v1 = pytest.importorskip("verifiers.v1")
+
     task_data_base: Any = v1.TaskData
     task_base: Any = v1.Task
     taskset_config_base: Any = v1.TasksetConfig
@@ -197,10 +266,14 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
 
     class _ArithmeticTaskData(task_data_base):
         expected: str = ""
+        expect_roles: list[str] = []
 
     class _ArithmeticTask(task_base[_ArithmeticTaskData]):
         @v1.reward
-        async def exact_answer(self, trace: Any) -> float:
+        async def exact_answer(self, trace: Any) -> float | None:
+            roles = [getattr(node.message, "role", None) for node in trace.nodes]
+            if self.data.expect_roles:
+                assert roles == self.data.expect_roles, f"expected roles {self.data.expect_roles}, got {roles}"
             reply = ""
             for node in reversed(trace.nodes):
                 if getattr(node.message, "role", None) == "assistant":
@@ -209,6 +282,17 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
                     break
             if reply == "__nan__":
                 return float("nan")
+            if reply == "__bug__":
+                raise ValueError("input tensor must be finite")
+            if reply == "__none__":
+                return None
+            if reply == "__drop__" and hasattr(trace, "drop"):
+                trace.drop("dropped by hook")
+                return 1.0
+            if reply == "__neg__":
+                return -2.0
+            if reply == "__high__":
+                return 3.0
             return 1.0 if self.data.expected in reply else 0.0
 
     class _ArithmeticTasksetConfig(taskset_config_base):
@@ -222,13 +306,27 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
                     prompt="Compute 6 * 7.",
                     system_prompt="Answer concisely.",
                     expected="42",
+                    expect_roles=["system", "user", "assistant"],
                 )
             )
             yield _ArithmeticTask(
                 _ArithmeticTaskData(
                     id="arith-2",
-                    prompt="Compute 11 + 19.",
+                    prompt=[
+                        v1.UserMessage(content="First turn"),
+                        v1.AssistantMessage(content="Ack"),
+                        v1.UserMessage(content="Compute 11 + 19."),
+                    ],
                     expected="30",
+                    expect_roles=["user", "assistant", "user", "assistant"],
+                )
+            )
+            yield _ArithmeticTask(
+                _ArithmeticTaskData(
+                    id="arith-empty",
+                    prompt=None,
+                    expected="ok",
+                    expect_roles=["assistant"],
                 )
             )
 
@@ -238,33 +336,125 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
     plugin_mod._ArithmeticTasksetConfig = _ArithmeticTasksetConfig  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "fwdi_real_arith_test", plugin_mod)
 
+    # 1. Plain slug, base `v1.EnvConfig`, empty `v1.EnvConfig`, and `env_id+taskset_id` with dict `env_config`
     adapted = adapt_verifiers_environment("fwdi_real_arith_test")
-    assert isinstance(adapted, Environment)
-    assert len(adapted.taskset.tasks) == 2
-    t0, t1 = adapted.taskset.tasks
+    assert isinstance(adapted, Environment) and len(adapted.taskset.tasks) == 3
+    t0, t1, t2 = adapted.taskset.tasks
     assert t0.task_id == "arith-1" and "6 * 7" in t0.prompt
-    assert t1.task_id == "arith-2"
+    assert t1.task_id == "arith-2" and "First turn" in t1.prompt and "11 + 19" in t1.prompt
+    assert t2.task_id == "arith-empty" and t2.prompt == ""
 
-    # Synchronous scoring on pass, fail, and fail-closed non-finite reward
+    adapted_base_cfg = adapt_verifiers_environment(
+        "fwdi_real_arith_test",
+        env_config=v1.EnvConfig(taskset=v1.TasksetConfig(id="fwdi_real_arith_test")),
+    )
+    assert len(adapted_base_cfg.taskset.tasks) == 3
+
+    adapted_empty_cfg = adapt_verifiers_environment("fwdi_real_arith_test", env_config=v1.EnvConfig())
+    assert len(adapted_empty_cfg.taskset.tasks) == 3
+
+    adapted_plus_dict = adapt_verifiers_environment(
+        "single_agent+fwdi_real_arith_test",
+        env_config={"taskset": v1.TasksetConfig()},
+    )
+    assert len(adapted_plus_dict.taskset.tasks) == 3
+
+    # 2. Synchronous scoring: pass, fail, multi-message roles, empty prompt (no synthetic UserMessage)
     ok_res = adapted.rubric.score(t0, "The result is 42.")
     assert ok_res.passed is True and ok_res.reward == 1.0
     assert ok_res.checks["reward:exact_answer"] is True
+    assert ok_res.metrics["raw_reward"] == 1.0
 
     bad_res = adapted.rubric.score(t0, "The result is 41.")
     assert bad_res.passed is False and bad_res.reward == 0.0
 
+    empty_res = adapted.rubric.score(t2, "ok")
+    assert empty_res.passed is True and empty_res.reward == 1.0
+
+    # 3. Non-finite reward fails closed; real ValueError bug inside hook still raises TaskError
     nan_res = adapted.rubric.score(t0, "__nan__")
     assert nan_res.passed is False and nan_res.reward == 0.0
     assert nan_res.checks["verifiers_v1_finite"] is False
 
-    # Scoring works cleanly even when invoked inside an already-running asyncio event loop
+    with pytest.raises(v1.TaskError):
+        adapted.rubric.score(t0, "__bug__")
+
+    # 4. Seeded `None` rewards (verifiers 0.5.2+) fail closed even at pass_threshold=0.0; 0.4.0 raises TaskError.
+    adapted_zero = adapt_verifiers_environment("fwdi_real_arith_test", pass_threshold=0.0)
+    if "dropped" in v1.Trace.model_fields:
+        none_res = adapted_zero.rubric.score(adapted_zero.taskset.tasks[0], "__none__")
+        assert none_res.passed is False and none_res.checks["verifiers_v1_has_rewards"] is False
+    else:
+        with pytest.raises(v1.TaskError):
+            adapted_zero.rubric.score(adapted_zero.taskset.tasks[0], "__none__")
+
+    # 5. Negative reward fails at pass_threshold=0.0; >1.0 reward passes at pass_threshold=1.5
+    neg_res = adapted_zero.rubric.score(adapted_zero.taskset.tasks[0], "__neg__")
+    assert neg_res.passed is False and neg_res.reward == 0.0 and neg_res.metrics["raw_reward"] == -2.0
+
+    adapted_high = adapt_verifiers_environment("fwdi_real_arith_test", pass_threshold=1.5)
+    high_res = adapted_high.rubric.score(adapted_high.taskset.tasks[0], "__high__")
+    assert high_res.passed is True and high_res.reward == 1.0 and high_res.metrics["raw_reward"] == 3.0
+
+    # 6. `trace.drop()` fails closed on versions that support it (0.5.2+)
+    if "dropped" in v1.Trace.model_fields:
+        drop_res = adapted.rubric.score(t0, "__drop__")
+        assert drop_res.passed is False and drop_res.checks["verifiers_v1_not_dropped"] is False
+
+    # 7. Scoring works inside an already-running asyncio event loop (and preserves multi-message trace)
     async def _score_inside_loop() -> Any:
         return adapted.rubric.score(t1, "30")
 
     loop_res = asyncio.run(_score_inside_loop())
     assert loop_res.passed is True and loop_res.reward == 1.0
 
-    # Unbounded upstream tasksets fail closed unless `max_tasks` bounds materialization
+    # 8. Penalty & zero-weight hooks + collision-free task_id deduplication
+    class _WeightedTask(task_base[_ArithmeticTaskData]):
+        @v1.reward(weight=1.0)
+        async def base_match(self, trace: Any) -> float:
+            reply = str(trace.nodes[-1].message.content)
+            return 1.0 if self.data.expected in reply else 0.0
+
+        @v1.reward(weight=-0.5)
+        async def length_penalty(self, trace: Any) -> float:
+            reply = str(trace.nodes[-1].message.content)
+            return 1.0 if "TOO_LONG" in reply else 0.0
+
+        @v1.reward(weight=0.0)
+        async def monitor_flag(self, trace: Any) -> float:
+            reply = str(trace.nodes[-1].message.content)
+            return 1.0 if "TAG" in reply else 0.0
+
+    class _DupIdTasksetConfig(taskset_config_base):
+        id: str = "fwdi_real_dup_test"
+
+    class _DupIdTaskset(taskset_base[_WeightedTask, _DupIdTasksetConfig]):
+        def load(self) -> Any:
+            yield _WeightedTask(_ArithmeticTaskData(id="foo", prompt="A", expected="ALPHA"))
+            yield _WeightedTask(_ArithmeticTaskData(id="foo-2", prompt="B", expected="BETA"))
+            yield _WeightedTask(_ArithmeticTaskData(id="foo", prompt="C", expected="GAMMA"))
+
+    dup_mod = types.ModuleType("fwdi_real_dup_test")
+    dup_mod.__all__ = ["_DupIdTaskset"]  # type: ignore[attr-defined]
+    dup_mod._DupIdTaskset = _DupIdTaskset  # type: ignore[attr-defined]
+    dup_mod._DupIdTasksetConfig = _DupIdTasksetConfig  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fwdi_real_dup_test", dup_mod)
+
+    dup_env = adapt_verifiers_environment("fwdi_real_dup_test")
+    ids = [t.task_id for t in dup_env.taskset.tasks]
+    assert len(set(ids)) == 3
+    r_a = dup_env.rubric.score(dup_env.taskset.tasks[0], "ALPHA TAG")
+    assert (
+        r_a.passed is True and r_a.checks["reward:length_penalty"] is True and r_a.checks["reward:monitor_flag"] is True
+    )
+    r_b = dup_env.rubric.score(dup_env.taskset.tasks[1], "BETA TOO_LONG")
+    assert r_b.checks["reward:length_penalty"] is False and r_b.metrics["reward:length_penalty"] == -0.5
+    r_c = dup_env.rubric.score(dup_env.taskset.tasks[2], "GAMMA")
+    assert r_c.passed is True and dup_env.rubric.score(dup_env.taskset.tasks[1], "GAMMA").passed is False
+
+    # 9. Unbounded upstream tasksets fail closed unless `max_tasks` bounds materialization without over-pulling
+    pulled_v1 = 0
+
     class _InfiniteTasksetConfig(taskset_config_base):
         id: str = "fwdi_real_inf_test"
 
@@ -272,8 +462,10 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
         INFINITE = True
 
         def load(self) -> Any:
+            nonlocal pulled_v1
             idx = 0
             while True:
+                pulled_v1 += 1
                 yield _ArithmeticTask(_ArithmeticTaskData(id=f"inf-{idx}", prompt=f"Repeat {idx}", expected=str(idx)))
                 idx += 1
 
@@ -286,6 +478,8 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
     with pytest.raises(ValueError, match="unbounded"):
         adapt_verifiers_environment("fwdi_real_inf_test")
 
+    pulled_v1 = 0
     bounded = adapt_verifiers_environment("fwdi_real_inf_test", max_tasks=3)
     assert len(bounded.taskset.tasks) == 3
+    assert pulled_v1 == 3
     assert bounded.rubric.score(bounded.taskset.tasks[2], "2").passed is True
