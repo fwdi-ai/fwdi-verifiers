@@ -52,7 +52,7 @@ jobs:
           if-no-files-found: error
 
   verifiers-compat:
-    if: github.event_name != 'workflow_call'
+    if: github.workflow == 'CI'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:

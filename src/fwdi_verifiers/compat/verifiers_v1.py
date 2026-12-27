@@ -190,20 +190,28 @@ def _build_v1_env_config(
             copy_fn = getattr(taskset_val, "model_copy", None)
             raw["taskset"] = copy_fn(update={"id": slug_taskset_id}) if callable(copy_fn) else {"id": slug_taskset_id}
     elif env_config_cls is not None and isinstance(env_config, env_config_cls):
-        updates: dict[str, Any] = {}
-        if not getattr(env_config, "id", None) and slug_env_id:
-            updates["id"] = slug_env_id
+        existing_id = getattr(env_config, "id", None)
         ts_obj = getattr(env_config, "taskset", None)
-        if ts_obj is None:
-            updates["taskset"] = {"id": slug_taskset_id}
-        elif not getattr(ts_obj, "id", None):
-            ts_copy = getattr(ts_obj, "model_copy", None)
-            updates["taskset"] = (
-                ts_copy(update={"id": slug_taskset_id}) if callable(ts_copy) else {"id": slug_taskset_id}
-            )
-        patched = env_config.model_copy(update=updates) if updates else env_config
-        # Always narrow through `resolve_env_config` so base `EnvConfig` resolves to concrete env config subclasses.
-        raw = patched.model_dump() if type(patched) is env_config_cls else patched
+        ts_id = getattr(ts_obj, "id", None) if ts_obj is not None else None
+        needs_id = not existing_id and bool(slug_env_id)
+        needs_ts_id = ts_obj is None or not ts_id
+        if needs_id or needs_ts_id or type(env_config) is env_config_cls:
+            dumped_cfg: dict[str, Any] = dict(env_config.model_dump(exclude_unset=True))
+            if existing_id:
+                dumped_cfg["id"] = existing_id
+            elif slug_env_id:
+                dumped_cfg["id"] = slug_env_id
+            if ts_obj is None:
+                dumped_cfg["taskset"] = {"id": slug_taskset_id}
+            else:
+                ts_dumped = (
+                    dict(ts_obj.model_dump(exclude_unset=True)) if callable(getattr(ts_obj, "model_dump", None)) else {}
+                )
+                ts_dumped["id"] = ts_id or slug_taskset_id
+                dumped_cfg["taskset"] = ts_dumped
+            raw = dumped_cfg
+        else:
+            raw = env_config
     else:
         return env_config
 

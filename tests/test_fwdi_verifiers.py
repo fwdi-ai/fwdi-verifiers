@@ -297,9 +297,11 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
 
     class _ArithmeticTasksetConfig(taskset_config_base):
         id: str = "fwdi_real_arith_test"
+        custom_tag: str = "narrowed"
 
     class _ArithmeticTaskset(taskset_base[_ArithmeticTask, _ArithmeticTasksetConfig]):
         def load(self) -> Any:
+            assert self.config.custom_tag == "narrowed"
             yield _ArithmeticTask(
                 _ArithmeticTaskData(
                     id="arith-1",
@@ -352,6 +354,11 @@ def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPat
 
     adapted_empty_cfg = adapt_verifiers_environment("fwdi_real_arith_test", env_config=v1.EnvConfig())
     assert len(adapted_empty_cfg.taskset.tasks) == 3
+
+    single_agent_cfg_cls = getattr(v1, "SingleAgentEnvConfig", None)
+    if single_agent_cfg_cls is not None:
+        adapted_sub_cfg = adapt_verifiers_environment("fwdi_real_arith_test", env_config=single_agent_cfg_cls())
+        assert len(adapted_sub_cfg.taskset.tasks) == 3
 
     adapted_plus_dict = adapt_verifiers_environment(
         "single_agent+fwdi_real_arith_test",
