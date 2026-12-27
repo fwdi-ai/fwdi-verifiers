@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -161,3 +162,130 @@ def test_resolve_environment_spec_enforces_version_pins() -> None:
     hub_pinned = resolve_environment_spec("forward/legal-citation-verifier@1.0.0")
     assert hub_pinned is not None and hub_pinned.version == "1.0.0"
     assert resolve_environment_spec("forward/legal-citation-verifier@999.0.0") is None
+
+
+def test_missing_verifiers_package_reports_accurate_version_requirement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When upstream `verifiers` is absent, the error cites real published versions (>=0.4.0,<1.0), never >=1.0."""
+    import importlib
+
+    real_import = importlib.import_module
+
+    def _blocked_import(name: str, package: str | None = None) -> Any:
+        if name == "verifiers" or name.startswith("verifiers."):
+            raise ImportError("No module named 'verifiers'")
+        return real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _blocked_import)
+    with pytest.raises(ImportError) as exc_info:
+        adapt_verifiers_environment("some_upstream_env")
+    msg = str(exc_info.value)
+    assert "verifiers>=0.4.0,<1.0" in msg
+    assert "verifiers>=1.0" not in msg
+
+
+def test_real_upstream_verifiers_v1_load_and_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load and score a real upstream `verifiers.v1` Taskset & Env through `verifiers.v1.load_environment`."""
+    import asyncio
+    import sys
+    import types
+
+    v1: Any = pytest.importorskip("verifiers.v1")
+    task_data_base: Any = v1.TaskData
+    task_base: Any = v1.Task
+    taskset_config_base: Any = v1.TasksetConfig
+    taskset_base: Any = v1.Taskset
+
+    class _ArithmeticTaskData(task_data_base):
+        expected: str = ""
+
+    class _ArithmeticTask(task_base[_ArithmeticTaskData]):
+        @v1.reward
+        async def exact_answer(self, trace: Any) -> float:
+            reply = ""
+            for node in reversed(trace.nodes):
+                if getattr(node.message, "role", None) == "assistant":
+                    content = node.message.content
+                    reply = content if isinstance(content, str) else ""
+                    break
+            if reply == "__nan__":
+                return float("nan")
+            return 1.0 if self.data.expected in reply else 0.0
+
+    class _ArithmeticTasksetConfig(taskset_config_base):
+        id: str = "fwdi_real_arith_test"
+
+    class _ArithmeticTaskset(taskset_base[_ArithmeticTask, _ArithmeticTasksetConfig]):
+        def load(self) -> Any:
+            yield _ArithmeticTask(
+                _ArithmeticTaskData(
+                    id="arith-1",
+                    prompt="Compute 6 * 7.",
+                    system_prompt="Answer concisely.",
+                    expected="42",
+                )
+            )
+            yield _ArithmeticTask(
+                _ArithmeticTaskData(
+                    id="arith-2",
+                    prompt="Compute 11 + 19.",
+                    expected="30",
+                )
+            )
+
+    plugin_mod = types.ModuleType("fwdi_real_arith_test")
+    plugin_mod.__all__ = ["_ArithmeticTaskset"]  # type: ignore[attr-defined]
+    plugin_mod._ArithmeticTaskset = _ArithmeticTaskset  # type: ignore[attr-defined]
+    plugin_mod._ArithmeticTasksetConfig = _ArithmeticTasksetConfig  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fwdi_real_arith_test", plugin_mod)
+
+    adapted = adapt_verifiers_environment("fwdi_real_arith_test")
+    assert isinstance(adapted, Environment)
+    assert len(adapted.taskset.tasks) == 2
+    t0, t1 = adapted.taskset.tasks
+    assert t0.task_id == "arith-1" and "6 * 7" in t0.prompt
+    assert t1.task_id == "arith-2"
+
+    # Synchronous scoring on pass, fail, and fail-closed non-finite reward
+    ok_res = adapted.rubric.score(t0, "The result is 42.")
+    assert ok_res.passed is True and ok_res.reward == 1.0
+    assert ok_res.checks["reward:exact_answer"] is True
+
+    bad_res = adapted.rubric.score(t0, "The result is 41.")
+    assert bad_res.passed is False and bad_res.reward == 0.0
+
+    nan_res = adapted.rubric.score(t0, "__nan__")
+    assert nan_res.passed is False and nan_res.reward == 0.0
+    assert nan_res.checks["verifiers_v1_finite"] is False
+
+    # Scoring works cleanly even when invoked inside an already-running asyncio event loop
+    async def _score_inside_loop() -> Any:
+        return adapted.rubric.score(t1, "30")
+
+    loop_res = asyncio.run(_score_inside_loop())
+    assert loop_res.passed is True and loop_res.reward == 1.0
+
+    # Unbounded upstream tasksets fail closed unless `max_tasks` bounds materialization
+    class _InfiniteTasksetConfig(taskset_config_base):
+        id: str = "fwdi_real_inf_test"
+
+    class _InfiniteTaskset(taskset_base[_ArithmeticTask, _InfiniteTasksetConfig]):
+        INFINITE = True
+
+        def load(self) -> Any:
+            idx = 0
+            while True:
+                yield _ArithmeticTask(_ArithmeticTaskData(id=f"inf-{idx}", prompt=f"Repeat {idx}", expected=str(idx)))
+                idx += 1
+
+    inf_mod = types.ModuleType("fwdi_real_inf_test")
+    inf_mod.__all__ = ["_InfiniteTaskset"]  # type: ignore[attr-defined]
+    inf_mod._InfiniteTaskset = _InfiniteTaskset  # type: ignore[attr-defined]
+    inf_mod._InfiniteTasksetConfig = _InfiniteTasksetConfig  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fwdi_real_inf_test", inf_mod)
+
+    with pytest.raises(ValueError, match="unbounded"):
+        adapt_verifiers_environment("fwdi_real_inf_test")
+
+    bounded = adapt_verifiers_environment("fwdi_real_inf_test", max_tasks=3)
+    assert len(bounded.taskset.tasks) == 3
+    assert bounded.rubric.score(bounded.taskset.tasks[2], "2").passed is True
