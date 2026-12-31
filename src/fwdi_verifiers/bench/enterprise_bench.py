@@ -329,7 +329,7 @@ _ERP_TEST_TASKS: tuple[TaskItem, ...] = (
     ),
     TaskItem(
         task_id="erp-012",
-        prompt="Eliminate intercompany loan balance IC-220 between Forlex Ltda and Forward Intelligence LLC.",
+        prompt="Eliminate intercompany loan balance IC-220 between Meridian Brasil Ltda and Meridian US LLC.",
         expected_signals={"expected_state": {"intercompany_eliminated": True}},
         slice_tag="accounting",
         family_id="fam-erp-ic-220",

@@ -74,7 +74,7 @@ jobs:
           uv venv --python ${{ matrix.python-version }} "$RUNNER_TEMP/verify-vf"
           source "$RUNNER_TEMP/verify-vf/bin/activate"
           wheel=$(realpath dist/*.whl)
-          uv pip install pytest "verifiers==${{ matrix.verifiers-version }}" "fwdi-verifiers[enterprise,cli,verifiers] @ file://$wheel"
+          uv pip install pytest "verifiers==${{ matrix.verifiers-version }}" "renderers<0.5.0" "fwdi-verifiers[enterprise,cli,verifiers] @ file://$wheel"
           uv pip check
           python -I -c "import verifiers, verifiers.v1"
           python -I -m pytest tests/test_fwdi_verifiers.py -k real_upstream_verifiers -v
